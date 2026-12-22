@@ -9,7 +9,7 @@ dependencies = [
     "click<8.2.0",
     "dm-tree",
     "einops",
-    "esm==3.1.6",
+    "esm==3.2.0",
     "hydra-core",
     "levenshtein",
     "lightning>=2.5.0.post0",
