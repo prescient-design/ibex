@@ -13,8 +13,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from contextlib import nullcontext
+
 import lightning.pytorch as pl
 import torch
+from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.optim import AdamW
 from torch.optim.lr_scheduler import LambdaLR, LinearLR
 from torch.utils.data import DataLoader, WeightedRandomSampler
@@ -26,6 +29,31 @@ from ibex.dataloader import ABDataset, collate_fn, string_to_input, sequence_col
 from ibex.loss import IbexLoss
 from ibex.utils import output_to_pdb, add_atom37_to_output, output_to_protein, ENSEMBLE_MODELS, checkpoint_path
 from ibex.openfold.model import StructureModule
+
+
+def _embed_chains(model: ESMC | None, heavy: str, light: str | None) -> torch.Tensor | None:
+    """Encode chains separately and return residue embeddings in heavy–light order."""
+    if model is None:
+        return None
+
+    # cuDNN attention can shift BF16 embeddings enough to flip ensemble selections.
+    attention = (
+        sdpa_kernel([SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH])
+        if model.device.type == "cuda"
+        else nullcontext()
+    )
+    sequences = (heavy, light) if light else (heavy,)
+    config = LogitsConfig(sequence=True, return_embeddings=True)
+    embeddings = []
+    with attention:
+        for sequence in sequences:
+            tokens = model.encode(ESMProtein(sequence=sequence))
+            output = model.logits(tokens, config)
+            if output.embeddings is None:
+                raise RuntimeError("ESM-C returned no residue embeddings")
+            embeddings.append(output.embeddings[0, 1:-1])
+    return torch.cat(embeddings)
+
 
 class IbexDataModule(pl.LightningDataModule):
     def __init__(
@@ -320,28 +348,29 @@ class Ibex(pl.LightningModule):
         else:
             self.model = StructureModule(**model_config)
 
-        if use_plm:
-            # # self.plm_model = AutoModelForMaskedLM.from_pretrained('Synthyra/ESMplusplus_small', trust_remote_code=True)
-            # self.plm_model = ESMC.from_pretrained("esmc_300m")
-            # self.plm_model.eval()
-            # for param in self.plm_model.parameters():
-            #     param.requires_grad = False
-            self.plm_model = True
-            if init_plm:
-                self.set_plm()
-            # self.plm_model = AutoModelForMaskedLM.from_pretrained('Synthyra/ESMplusplus_small', trust_remote_code=True)
-        else:
-            self.plm_model = None
+        self.plm_model = True if use_plm else None
+        if use_plm and init_plm:
+            self.set_plm()
 
     def set_plm(self):
         if self.plm_model is not None:
-            self.plm_model = ESMC.from_pretrained("esmc_300m")
+            # ESM 3.2.0's from_pretrained auto-enables external FlashAttention,
+            # which bypasses PyTorch's SDPA context. Mirror its device and dtype.
+            from esm.pretrained import ESMC_300M_202412
+
+            device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+            self.plm_model = ESMC_300M_202412(device=device, use_flash_attn=False)
+            if device.type == "cuda":
+                self.plm_model.to(torch.bfloat16)
             self.plm_model.eval()
             for param in self.plm_model.parameters():
                 param.requires_grad = False
 
     @classmethod
     def load_from_ensemble_checkpoint(cls, checkpoint_path, map_location=None):
+        # The published Ibex v1 checkpoint contains CUDA tensors.
+        if map_location is None and not torch.cuda.is_available():
+            map_location = "cpu"
         checkpoint = torch.load(checkpoint_path, map_location=map_location, weights_only=False)
         state_dicts = checkpoint['state_dicts']
         model_config = checkpoint['model_config']
@@ -474,42 +503,7 @@ class Ibex(pl.LightningModule):
     def predict(self, fv_heavy, fv_light, device, ensemble=False, pdb_string=True, apo=False):
         self.model.eval()
         self.to(device)
-        if self.plm_model is not None:
-            self.plm_model.to(device)
-            if fv_light is None or fv_light=="":
-                # for nanobodies, embed the heavy chain
-                prot_h = ESMProtein(sequence=fv_heavy)
-                prot_tensor_h = self.plm_model.encode(prot_h)
-                logits_output_h = self.plm_model.logits(
-                    prot_tensor_h, LogitsConfig(sequence=True, return_embeddings=True)
-                )
-                embedding = logits_output_h.embeddings[0,1:-1]
-                # tokenized = self.plm_model.tokenizer([fv_heavy], padding=True, return_tensors='pt')
-                # output = self.plm_model(**tokenized)
-                # embedding = output.last_hidden_state[0][1:-1]
-            else:
-                # for antibodies, embed both chains
-                prot_h = ESMProtein(sequence=fv_heavy)
-                prot_tensor_h = self.plm_model.encode(prot_h)
-                logits_output_h = self.plm_model.logits(
-                    prot_tensor_h, LogitsConfig(sequence=True, return_embeddings=True)
-                )
-                embed_vh = logits_output_h.embeddings[0,1:-1]
-
-                prot_l = ESMProtein(sequence=fv_light)
-                prot_tensor_l = self.plm_model.encode(prot_l)
-                logits_output_l = self.plm_model.logits(
-                    prot_tensor_l, LogitsConfig(sequence=True, return_embeddings=True)
-                )
-                embed_vl = logits_output_l.embeddings[0,1:-1]
-                # tokenized = self.plm_model.tokenizer([fv_heavy,fv_light], padding=True, return_tensors='pt')
-                # output = self.plm_model(**tokenized)
-                # embed_vh=output.last_hidden_state[0][1:len(fv_heavy)+1]
-                # embed_vl=output.last_hidden_state[1][1:len(fv_light)+1]
-                embedding = torch.concat([embed_vh, embed_vl])
-        else:
-            # if PLM is not used, set embedding to None and use one-hot encoding instead
-            embedding = None
+        embedding = _embed_chains(self.plm_model, fv_heavy, fv_light)
         ab_input = string_to_input(heavy=fv_heavy, light=fv_light, apo=apo, conformation_aware=self.conformation_aware, embedding=embedding, device=device)
         ab_input_batch = {
             key: (value.unsqueeze(0) if key not in ["single", "pair", "plm_embedding"] else value)
@@ -538,65 +532,11 @@ class Ibex(pl.LightningModule):
         self.model.eval()
         self.to(device)
 
-        # if self.plm_model is not None:
-        #     fv_heavy_embedding = self.plm_model.embed_dataset(
-        #         fv_heavy_batch,
-        #         batch_size=batch_size,
-        #         max_len=max([len(x) for x in fv_heavy_batch]),
-        #         full_embeddings=True,
-        #         full_precision=False,
-        #         pooling_type="mean",
-        #         num_workers=num_workers,
-        #         sql=False
-        #     )
-        #     fv_light_embedding = self.plm_model.embed_dataset(
-        #         [light for light in fv_light_batch if light is not None and light!=''],
-        #         batch_size=batch_size,
-        #         max_len=max([len(x) for x in fv_light_batch]),
-        #         full_embeddings=True,
-        #         full_precision=False,
-        #         pooling_type="mean",
-        #         num_workers=num_workers,
-        #         sql=False
-        #     ) if fv_light_batch is not None else None
-        # else:
-        #     fv_heavy_embedding = None
-        #     fv_light_embedding = None
-
         batch = []
         for i, fv_heavy in enumerate(fv_heavy_batch):
             fv_light = fv_light_batch[i] if fv_light_batch is not None else None
             apo = apo_list[i] if apo_list is not None else False
-            # if fv_light_embedding is None and fv_heavy_embedding is not None:
-            #     embedding = fv_heavy_embedding[fv_heavy][1:len(fv_heavy)+1]
-            # elif fv_light_embedding is not None:
-            #     embedding = torch.concat([
-            #         fv_heavy_embedding[fv_heavy][1:len(fv_heavy)+1],
-            #         fv_light_embedding[fv_light][1:len(fv_light)+1]
-            #     ])
-            # else:
-            #     embedding = None
-            if self.plm_model is not None:
-                prot_h = ESMProtein(sequence=fv_heavy)
-                prot_tensor_h = self.plm_model.encode(prot_h)
-                logits_output_h = self.plm_model.logits(
-                    prot_tensor_h, LogitsConfig(sequence=True, return_embeddings=True)
-                )
-                embed_vh = logits_output_h.embeddings[0,1:-1]
-                if fv_light is None or fv_light=="":
-                    # for nanobodies, embed the heavy chain
-                    embedding = embed_vh
-                else:
-                    # for antibodies, embed both chains
-                    prot_l = ESMProtein(sequence=fv_light)
-                    prot_tensor_l = self.plm_model.encode(prot_l)
-                    logits_output_l = self.plm_model.logits(
-                        prot_tensor_l, LogitsConfig(sequence=True, return_embeddings=True)
-                    )
-                    embed_vl = logits_output_l.embeddings[0,1:-1]
-                    embedding = torch.concat([embed_vh, embed_vl])
-            else:
-                embedding = None
+            embedding = _embed_chains(self.plm_model, fv_heavy, fv_light)
             batch.append(string_to_input(heavy=fv_heavy, light=fv_light, apo=apo, conformation_aware=self.conformation_aware, embedding=embedding, device=device))
 
         ab_input_batch = sequence_collate_fn(batch)
